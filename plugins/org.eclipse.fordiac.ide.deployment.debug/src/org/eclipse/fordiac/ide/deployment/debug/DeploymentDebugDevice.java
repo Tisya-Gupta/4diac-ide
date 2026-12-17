@@ -23,6 +23,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
@@ -31,7 +32,10 @@ import java.util.stream.Stream;
 import org.eclipse.core.resources.IMarkerDelta;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.ILog;
+import org.eclipse.core.runtime.IProgressMonitor;
+import org.eclipse.core.runtime.IStatus;
 import org.eclipse.core.runtime.Status;
+import org.eclipse.core.runtime.jobs.Job;
 import org.eclipse.debug.core.DebugEvent;
 import org.eclipse.debug.core.DebugException;
 import org.eclipse.debug.core.DebugPlugin;
@@ -74,19 +78,35 @@ public class DeploymentDebugDevice extends DeploymentDebugElement implements IDe
 	private final Map<String, IWatch> watches = new ConcurrentSkipListMap<>();
 	private final AtomicLong variableUpdateCount = new AtomicLong();
 
-	private boolean terminate;
+	private final Object connectionLock = new Object();
+	private final Job reconnectJob;
+
+	private ScheduledFuture<Void> queryResourcesFuture;
+	private ScheduledFuture<Void> readWatchesFuture;
+	private volatile boolean disconnected;
+	private volatile boolean closed;
+	private volatile boolean terminate;
 
 	public DeploymentDebugDevice(final Device device, final DeploymentDebugTarget debugTarget,
 			final boolean allowTerminate, final Duration pollingInterval,
 			final List<DeploymentLaunchWatchpoint> launchWatches, final String profile) {
+		this(IDeviceManagementExecutorService.of(new SharedWatchDeviceManagementInteractor(
+				DeviceManagementInteractorFactory.INSTANCE.getDeviceManagementInteractor(device, null, profile))),
+				device, debugTarget, allowTerminate, pollingInterval, launchWatches);
+	}
+
+	protected DeploymentDebugDevice(final IDeviceManagementExecutorService deviceManagementExecutor,
+			final Device device, final DeploymentDebugTarget debugTarget, final boolean allowTerminate,
+			final Duration pollingInterval, final List<DeploymentLaunchWatchpoint> launchWatches) {
 		super(debugTarget);
 		this.device = Objects.requireNonNull(device);
 		this.allowTerminate = allowTerminate;
-		this.pollingInterval = pollingInterval;
+		this.pollingInterval = Objects.requireNonNull(pollingInterval);
 		this.launchWatches = launchWatches;
-
-		deviceManagementExecutor = IDeviceManagementExecutorService.of(new SharedWatchDeviceManagementInteractor(
-				DeviceManagementInteractorFactory.INSTANCE.getDeviceManagementInteractor(device, null, profile)));
+		this.deviceManagementExecutor = Objects.requireNonNull(deviceManagementExecutor);
+		reconnectJob = Job.createSystem(
+				MessageFormat.format(Messages.DeploymentDebugTarget_ConnectJobName, device.getName()),
+				this::reconnect);
 
 		DebugPlugin.getDefault().getBreakpointManager().addBreakpointListener(this);
 		debugTarget.getLaunch().addDebugTarget(this);
@@ -137,20 +157,91 @@ public class DeploymentDebugDevice extends DeploymentDebugElement implements IDe
 	}
 
 	protected void handleDeviceError(final DeploymentException exception) {
+		synchronized (connectionLock) {
+			if (closed || disconnected || terminate || deviceManagementExecutor.isShutdown()) {
+				return;
+			}
+			disconnected = true;
+			cancelPolling();
+			deviceManagementExecutor.disconnectAsync();
+			reconnectJob.schedule(pollingInterval.toMillis());
+		}
 		ILog.get().warn(exception.getLocalizedMessage(), exception);
-		if (canDisconnect()) {
-			deviceManagementExecutor.shutdown();
-			terminated();
+		incrementVariableUpdateCount();
+		watches.values().forEach(IWatch::disconnected);
+		getPrimaryDebugTarget().updateWatches(false);
+		fireChangeEvent(DebugEvent.STATE);
+	}
+
+	protected IStatus reconnect(final IProgressMonitor monitor) {
+		synchronized (connectionLock) {
+			if (closed || terminate || !disconnected || deviceManagementExecutor.isShutdown()
+					|| monitor.isCanceled()) {
+				return Status.CANCEL_STATUS;
+			}
+		}
+		if (deviceManagementExecutor.isConnected()) {
+			try {
+				deviceManagementExecutor.disconnect();
+			} catch (final DeploymentException e) {
+				// ignore disconnect errors while cleaning up stale connection before reconnect
+			}
+		}
+		try {
+			deviceManagementExecutor.connect();
+		} catch (final DeploymentException e) {
+			synchronized (connectionLock) {
+				if (!closed && !terminate && disconnected && !deviceManagementExecutor.isShutdown()
+						&& !monitor.isCanceled()) {
+					reconnectJob.schedule(pollingInterval.toMillis());
+				}
+			}
+			return Status.OK_STATUS;
+		}
+		synchronized (connectionLock) {
+			if (closed || terminate || monitor.isCanceled()) {
+				if (!deviceManagementExecutor.isShutdown()) {
+					deviceManagementExecutor.disconnectAsync();
+				}
+				return Status.CANCEL_STATUS;
+			}
+			disconnected = false;
+			if (!deviceManagementExecutor.isShutdown()) {
+				startPolling();
+			}
+		}
+		fireChangeEvent(DebugEvent.STATE);
+		return Status.OK_STATUS;
+	}
+
+	private void startPolling() {
+		queryResourcesFuture = deviceManagementExecutor.queryResourcesPeriodically(this::updateResources,
+				this::handleDeviceError, pollingInterval.toMillis(), TimeUnit.MILLISECONDS);
+		readWatchesFuture = deviceManagementExecutor.readWatchesPeriodically(this::updateWatches,
+				this::handleDeviceError, pollingInterval.toMillis(), TimeUnit.MILLISECONDS);
+	}
+
+	private void cancelPolling() {
+		if (queryResourcesFuture != null) {
+			queryResourcesFuture.cancel(false);
+			queryResourcesFuture = null;
+		}
+		if (readWatchesFuture != null) {
+			readWatchesFuture.cancel(false);
+			readWatchesFuture = null;
 		}
 	}
 
 	public void connect() throws DebugException {
 		try {
 			deviceManagementExecutor.connect();
-			deviceManagementExecutor.queryResourcesPeriodically(this::updateResources, this::handleDeviceError,
-					pollingInterval.toMillis(), TimeUnit.MILLISECONDS);
-			deviceManagementExecutor.readWatchesPeriodically(this::updateWatches, this::handleDeviceError,
-					pollingInterval.toMillis(), TimeUnit.MILLISECONDS);
+			synchronized (connectionLock) {
+				if (closed || deviceManagementExecutor.isShutdown()) {
+					return;
+				}
+				disconnected = false;
+				startPolling();
+			}
 			try (EvaluatorCache _ = EvaluatorCache.open()) {
 				launchWatches.forEach(this::addWatch);
 				Stream.of(DebugPlugin.getDefault().getBreakpointManager().getBreakpoints())
@@ -166,6 +257,11 @@ public class DeploymentDebugDevice extends DeploymentDebugElement implements IDe
 
 	@Override
 	public void disconnect() throws DebugException {
+		synchronized (connectionLock) {
+			closed = true;
+			cancelPolling();
+			reconnectJob.cancel();
+		}
 		try {
 			deviceManagementExecutor.close();
 		} catch (final Exception e) {
@@ -447,7 +543,7 @@ public class DeploymentDebugDevice extends DeploymentDebugElement implements IDe
 
 	@Override
 	public boolean canTerminate() {
-		return !deviceManagementExecutor.isTerminated() && allowTerminate;
+		return !closed && !terminate && !deviceManagementExecutor.isTerminated() && allowTerminate;
 	}
 
 	@Override
@@ -457,16 +553,17 @@ public class DeploymentDebugDevice extends DeploymentDebugElement implements IDe
 
 	@Override
 	public boolean canDisconnect() {
-		return !isDisconnected();
+		return !closed && !terminate && !deviceManagementExecutor.isTerminated();
 	}
 
 	@Override
 	public boolean isDisconnected() {
-		return !terminate && deviceManagementExecutor.isTerminated();
+		return !terminate && (disconnected || deviceManagementExecutor.isTerminated());
 	}
 
 	public boolean isAlive() {
-		return !deviceManagementExecutor.isShutdown() && deviceManagementExecutor.isConnected();
+		return !closed && !disconnected && !deviceManagementExecutor.isShutdown()
+				&& deviceManagementExecutor.isConnected();
 	}
 
 	@Override

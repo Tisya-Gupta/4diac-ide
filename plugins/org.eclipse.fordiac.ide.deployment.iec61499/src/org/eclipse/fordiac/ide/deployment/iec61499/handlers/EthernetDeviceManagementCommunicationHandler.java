@@ -61,16 +61,25 @@ public class EthernetDeviceManagementCommunicationHandler implements IDeviceMana
 
 	@Override
 	public void connect(final String address) throws DeploymentException {
+		if (isConnected()) {
+			disconnect();
+		}
 		mgrInfo = getValidMgrInformation(address);
-		socket = new Socket();
+		final Socket newSocket = new Socket();
 		final int timeout = IEC61499PreferenceConstants.getConnectionTimeout();
 		final SocketAddress sockaddr = new InetSocketAddress(mgrInfo.iP, mgrInfo.port);
 		try {
-			socket.connect(sockaddr, timeout); // 3s as timeout
-			socket.setSoTimeout(timeout);
-			outputStream = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
-			inputStream = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
+			newSocket.connect(sockaddr, timeout); // 3s as timeout
+			newSocket.setSoTimeout(timeout);
+			outputStream = new DataOutputStream(new BufferedOutputStream(newSocket.getOutputStream()));
+			inputStream = new DataInputStream(new BufferedInputStream(newSocket.getInputStream()));
+			socket = newSocket;
 		} catch (final IOException e) {
+			try {
+				newSocket.close();
+			} catch (final IOException closeException) {
+				e.addSuppressed(closeException);
+			}
 			throw new DeploymentException(Messages.EthernetDeviceManagementCommunicationHandler_CouldNotConnectToDevice,
 					e);
 		}
@@ -79,15 +88,25 @@ public class EthernetDeviceManagementCommunicationHandler implements IDeviceMana
 	@Override
 	public void disconnect() throws DeploymentException {
 		try {
-			outputStream.close();
-			inputStream.close();
-			socket.close();
+			closeConnection();
 			Thread.sleep(MS_SLEEP_IN_DISCONNECT); // TODO check this sleep!
 		} catch (final IOException e) {
 			throw new DeploymentException(Messages.DeploymentExecutor_DisconnectFailed, e);
 		} catch (final InterruptedException e) {
 			Thread.currentThread().interrupt(); // mark interruption
 			ILog.get().error(e.getMessage(), e);
+		}
+	}
+
+	private void closeConnection() throws IOException {
+		final Socket currentSocket = socket;
+		final DataInputStream currentInput = inputStream;
+		final DataOutputStream currentOutput = outputStream;
+		outputStream = null;
+		inputStream = null;
+		socket = null;
+		try (currentSocket; currentInput; currentOutput) {
+			// closed in reverse order so streams close before the socket
 		}
 	}
 
